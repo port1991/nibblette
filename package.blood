@@ -1,0 +1,6 @@
+Package {
+    name: "nibblette"
+    version: "0.1.0"
+    entry: "nibblette.main"
+    ffi: Ffi { symbols: ["tcgetattr", "tcsetattr"] }
+}

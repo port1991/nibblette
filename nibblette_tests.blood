@@ -1,0 +1,397 @@
+namespace nibblette
+
+fn machine(prog: Vec<u8>) -> Chip8 {
+    let c = new_chip(1)
+    let ok = load_rom(mut c, prog)
+    assert ok
+    c
+}
+
+fn run_n(mut c: Chip8, n: u64) {
+    for _k in 0..n { assert step(mut c) }
+}
+
+fn lit(bytes: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for b in bytes { v.push(b) }
+    v
+}
+
+test "00E0 clears the display" {
+    let c = machine(lit([0x00, 0xE0]))
+    c.display[100] = 1
+    run_n(mut c, 1)
+    let sum = 0u64
+    for p in c.display { sum = sum + p.to_u64() }
+    assert sum == 0
+    assert c.pc == 0x202
+}
+
+test "1NNN jumps and 0NNN is ignored" {
+    let c = machine(lit([0x0A, 0xBC, 0x12, 0x34]))
+    run_n(mut c, 1)
+    assert c.pc == 0x202
+    run_n(mut c, 1)
+    assert c.pc == 0x234
+}
+
+test "2NNN calls and 00EE returns" {
+    let c = machine(lit([0x22, 0x06, 0x12, 0x02, 0x00, 0x00, 0x00, 0xEE]))
+    run_n(mut c, 1)
+    assert c.pc == 0x206
+    assert c.sp == 1
+    run_n(mut c, 1)
+    assert c.pc == 0x202
+    assert c.sp == 0
+}
+
+test "nested calls return in order" {
+    let c = machine(lit([0x22, 0x04, 0x12, 0x02, 0x22, 0x08, 0x00, 0xEE, 0x00, 0xEE]))
+    run_n(mut c, 4)
+    assert c.pc == 0x202
+    assert c.sp == 0
+}
+
+test "return with empty stack is an error" {
+    let c = machine(lit([0x00, 0xEE]))
+    assert !step(mut c)
+    assert c.error.len() > 0
+}
+
+test "3XNN and 4XNN skip conditionally" {
+    let c = machine(lit([0x60, 0x05, 0x30, 0x05, 0x00, 0x00, 0x40, 0x05, 0x61, 0x01, 0x41, 0x02, 0x00, 0x00, 0x62, 0x01]))
+    run_n(mut c, 2)
+    assert c.pc == 0x206
+    run_n(mut c, 1)
+    assert c.pc == 0x208
+    run_n(mut c, 2)
+    assert c.pc == 0x20E
+    run_n(mut c, 1)
+    assert c.v[2] == 1
+}
+
+test "5XY0 and 9XY0 compare registers" {
+    let c = machine(lit([0x60, 0x07, 0x61, 0x07, 0x50, 0x10, 0x62, 0x01, 0x90, 0x10, 0x63, 0x01, 0x00, 0x00, 0x91, 0x20]))
+    run_n(mut c, 3)
+    assert c.pc == 0x208
+    run_n(mut c, 2)
+    assert c.pc == 0x20C
+    assert c.v[3] == 1
+    run_n(mut c, 1)
+    assert c.pc == 0x20E
+}
+
+test "6XNN loads and 7XNN adds with wrap" {
+    let c = machine(lit([0x6A, 0xFF, 0x7A, 0x02]))
+    run_n(mut c, 2)
+    assert c.v[10] == 1
+}
+
+test "8XY0 copies" {
+    let c = machine(lit([0x61, 0x42, 0x80, 0x10]))
+    run_n(mut c, 2)
+    assert c.v[0] == 0x42
+}
+
+test "8XY1 OR, 8XY2 AND, 8XY3 XOR reset VF on CHIP-8" {
+    let c = machine(lit([0x60, 0xF0, 0x61, 0x3C, 0x6F, 0x01, 0x80, 0x11, 0x62, 0xF0, 0x82, 0x12, 0x63, 0xF0, 0x83, 0x13]))
+    run_n(mut c, 4)
+    assert c.v[0] == 0xFC
+    assert c.v[15] == 0
+    c.v[15] = 1
+    run_n(mut c, 2)
+    assert c.v[2] == 0x30
+    assert c.v[15] == 0
+    c.v[15] = 1
+    run_n(mut c, 2)
+    assert c.v[3] == 0xCC
+    assert c.v[15] == 0
+}
+
+test "modern quirks keep VF after logic ops" {
+    let c = machine(lit([0x60, 0xF0, 0x61, 0x0F, 0x6F, 0x01, 0x80, 0x11]))
+    c.quirk_vf_reset = false
+    run_n(mut c, 4)
+    assert c.v[0] == 0xFF
+    assert c.v[15] == 1
+}
+
+test "8XY4 adds and sets carry, VF as operand read first" {
+    let c = machine(lit([0x60, 0xFF, 0x61, 0x01, 0x80, 0x14, 0x62, 0x10, 0x63, 0x20, 0x82, 0x34]))
+    run_n(mut c, 3)
+    assert c.v[0] == 0
+    assert c.v[15] == 1
+    run_n(mut c, 3)
+    assert c.v[2] == 0x30
+    assert c.v[15] == 0
+    let d = machine(lit([0x6F, 0x05, 0x60, 0x01, 0x8F, 0x04]))
+    run_n(mut d, 3)
+    assert d.v[15] == 0
+}
+
+test "8XY5 subtracts and sets NOT borrow" {
+    let c = machine(lit([0x60, 0x05, 0x61, 0x03, 0x80, 0x15, 0x62, 0x01, 0x63, 0x03, 0x82, 0x35]))
+    run_n(mut c, 3)
+    assert c.v[0] == 2
+    assert c.v[15] == 1
+    run_n(mut c, 3)
+    assert c.v[2] == 0xFE
+    assert c.v[15] == 0
+}
+
+test "8XY7 SUBN sets NOT borrow" {
+    let c = machine(lit([0x60, 0x03, 0x61, 0x05, 0x80, 0x17, 0x62, 0x09, 0x63, 0x01, 0x82, 0x37]))
+    run_n(mut c, 3)
+    assert c.v[0] == 2
+    assert c.v[15] == 1
+    run_n(mut c, 3)
+    assert c.v[2] == 0xF8
+    assert c.v[15] == 0
+}
+
+test "8XY6 and 8XYE shift VY on CHIP-8" {
+    let c = machine(lit([0x61, 0x83, 0x80, 0x16, 0x82, 0x1E]))
+    run_n(mut c, 2)
+    assert c.v[0] == 0x41
+    assert c.v[15] == 1
+    run_n(mut c, 1)
+    assert c.v[2] == 0x06
+    assert c.v[15] == 1
+}
+
+test "shift quirk uses VX" {
+    let c = machine(lit([0x60, 0x03, 0x61, 0x80, 0x80, 0x16]))
+    c.quirk_shift = true
+    run_n(mut c, 3)
+    assert c.v[0] == 1
+    assert c.v[15] == 1
+}
+
+test "ANNN sets I" {
+    let c = machine(lit([0xA1, 0x23]))
+    run_n(mut c, 1)
+    assert c.i == 0x123
+}
+
+test "BNNN jumps with V0, BXNN with VX under jump quirk" {
+    let c = machine(lit([0x60, 0x02, 0x61, 0x10, 0xB3, 0x00]))
+    run_n(mut c, 3)
+    assert c.pc == 0x302
+    let d = machine(lit([0x60, 0x02, 0x63, 0x10, 0xB3, 0x00]))
+    d.quirk_jump = true
+    run_n(mut d, 3)
+    assert d.pc == 0x310
+}
+
+test "CXNN masks random bits" {
+    let c = machine(lit([0xC0, 0x0F, 0x12, 0x00]))
+    let seen_set = 0u8
+    let seen_clear = 0u8
+    for _k in 0..400 {
+        c.pc = 0x200
+        run_n(mut c, 1)
+        assert (c.v[0] & 0xF0) == 0
+        seen_set = seen_set | c.v[0]
+        seen_clear = seen_clear | (c.v[0] ^ 0x0F)
+    }
+    assert seen_set == 0x0F
+    assert (seen_clear & 0x0F) == 0x0F
+}
+
+test "DXYN draws a sprite and detects collisions" {
+    let c = machine(lit([0xA3, 0x00, 0x60, 0x00, 0x61, 0x00, 0xD0, 0x11, 0xD0, 0x11]))
+    c.quirk_display_wait = false
+    c.mem[0x300] = 0x80
+    run_n(mut c, 4)
+    assert c.display[0] == 1
+    assert c.v[15] == 0
+    run_n(mut c, 1)
+    assert c.display[0] == 0
+    assert c.v[15] == 1
+}
+
+test "DXYN clips at the right and bottom edges" {
+    let c = machine(lit([0xA3, 0x00, 0x60, 0x3F, 0x61, 0x1F, 0xD0, 0x12]))
+    c.mem[0x300] = 0xC0
+    c.mem[0x301] = 0xC0
+    run_n(mut c, 4)
+    assert c.display[31 * 64 + 63] == 1
+    let sum = 0u64
+    for p in c.display { sum = sum + p.to_u64() }
+    assert sum == 1
+}
+
+test "DXYN wraps start coordinates" {
+    let c = machine(lit([0xA3, 0x00, 0x60, 0x40, 0x61, 0x20, 0xD0, 0x11]))
+    c.mem[0x300] = 0x80
+    run_n(mut c, 4)
+    assert c.display[0] == 1
+}
+
+test "display wait allows one draw per frame" {
+    let c = machine(lit([0xA3, 0x00, 0xD0, 0x01, 0xD0, 0x01, 0xD0, 0x01]))
+    c.mem[0x300] = 0x80
+    c.cpf = 100
+    run_n(mut c, 2)
+    assert c.pc == 0x204
+    run_n(mut c, 5)
+    assert c.pc == 0x204
+}
+
+test "EX9E and EXA1 skip on key state" {
+    let c = machine(lit([0x60, 0x05, 0xE0, 0x9E, 0x61, 0x01, 0xE0, 0xA1, 0x00, 0x00, 0x62, 0x01]))
+    run_n(mut c, 2)
+    assert c.pc == 0x204
+    run_n(mut c, 1)
+    assert c.v[1] == 1
+    c.keys[5] = true
+    c.pc = 0x202
+    run_n(mut c, 1)
+    assert c.pc == 0x206
+    run_n(mut c, 1)
+    assert c.pc == 0x208
+    run_n(mut c, 1)
+    assert c.v[2] == 0
+}
+
+test "FX07 and FX15 read and set the delay timer" {
+    let c = machine(lit([0x60, 0x2A, 0xF0, 0x15, 0x61, 0x00, 0xF1, 0x07]))
+    c.cpf = 1000
+    run_n(mut c, 4)
+    assert c.dt == 0x2A
+    assert c.v[1] == 0x2A
+}
+
+test "delay timer counts down once per frame" {
+    let c = machine(lit([0x60, 0x0A, 0xF0, 0x15, 0x12, 0x04]))
+    c.cpf = 10
+    run_n(mut c, 2)
+    assert c.dt == 10
+    run_n(mut c, 8)
+    assert c.dt == 9
+    run_n(mut c, 10)
+    assert c.dt == 8
+}
+
+test "FX18 sets the sound timer" {
+    let c = machine(lit([0x60, 0x07, 0xF0, 0x18]))
+    run_n(mut c, 2)
+    assert c.st == 7
+}
+
+test "FX0A waits for a key press and release" {
+    let c = machine(lit([0xF3, 0x0A, 0x64, 0x01]))
+    run_n(mut c, 5)
+    assert c.pc == 0x200
+    assert c.v[4] == 0
+    c.keys[9] = true
+    run_n(mut c, 3)
+    assert c.pc == 0x200
+    assert c.v[3] == 0
+    c.keys[9] = false
+    run_n(mut c, 1)
+    assert c.v[3] == 9
+    assert c.pc == 0x202
+}
+
+test "timers keep running while FX0A waits" {
+    let c = machine(lit([0xF0, 0x0A]))
+    c.dt = 20
+    c.cpf = 4
+    run_n(mut c, 8)
+    assert c.dt == 18
+}
+
+test "FX1E adds VX to I" {
+    let c = machine(lit([0xA0, 0x10, 0x60, 0x05, 0xF0, 0x1E]))
+    run_n(mut c, 3)
+    assert c.i == 0x15
+}
+
+test "FX29 points I at the font sprite" {
+    let c = machine(lit([0x60, 0x0A, 0xF0, 0x29, 0x61, 0x00, 0xF1, 0x29]))
+    run_n(mut c, 2)
+    assert c.i == 0x50 + 50
+    assert c.mem[c.i.to_u64()] == 0xF0
+    run_n(mut c, 2)
+    assert c.i == 0x50
+    assert c.mem[0x50] == 0xF0
+}
+
+test "FX33 stores BCD" {
+    let c = machine(lit([0xA3, 0x00, 0x60, 0xFE, 0xF0, 0x33]))
+    run_n(mut c, 3)
+    assert c.mem[0x300] == 2
+    assert c.mem[0x301] == 5
+    assert c.mem[0x302] == 4
+}
+
+test "FX55 and FX65 store and load, incrementing I" {
+    let c = machine(lit([0xA3, 0x00, 0x60, 0x11, 0x61, 0x22, 0x62, 0x33, 0xF2, 0x55, 0xA3, 0x00, 0xF2, 0x65]))
+    run_n(mut c, 5)
+    assert c.mem[0x300] == 0x11
+    assert c.mem[0x301] == 0x22
+    assert c.mem[0x302] == 0x33
+    assert c.mem[0x303] == 0
+    assert c.i == 0x303
+    run_n(mut c, 2)
+    assert c.v[0] == 0x11
+    assert c.v[2] == 0x33
+    assert c.i == 0x303
+}
+
+test "modern memory quirk leaves I unchanged" {
+    let c = machine(lit([0xA3, 0x00, 0xF2, 0x55]))
+    c.quirk_memory = false
+    run_n(mut c, 2)
+    assert c.i == 0x300
+}
+
+test "unknown opcodes report an error" {
+    let c = machine(lit([0x80, 0x18]))
+    assert !step(mut c)
+    let d = machine(lit([0x50, 0x11]))
+    assert !step(mut d)
+}
+
+test "ROM loads at 0x200 and rejects oversized ROMs" {
+    let c = new_chip(1)
+    assert load_rom(mut c, lit([0xAB, 0xCD]))
+    assert c.mem[0x200] == 0xAB
+    assert c.mem[0x201] == 0xCD
+    let big: Vec<u8> = []
+    for _k in 0..3585 { big.push(0) }
+    assert !load_rom(mut c, big)
+}
+
+test "renderers produce 64-wide output" {
+    let c = new_chip(1)
+    c.display[0] = 1
+    let a = render_ascii(c)
+    assert a.starts_with("#.")
+    let b = render_blocks(c)
+    assert b.starts_with("\u{2580}")
+    let p = render_ppm(c, 2)
+    assert p.len() > 64 * 2 * 32 * 2 * 3
+}
+
+test "keyboard layout maps to the CHIP-8 keypad" {
+    assert key_for(49) == 1
+    assert key_for(52) == 0xC
+    assert key_for(113) == 4
+    assert key_for(81) == 4
+    assert key_for(120) == 0
+    assert key_for(118) == 0xF
+    assert key_for(112) == 16
+}
+
+test "command line parsing" {
+    let o = parse_args(["--headless", "-c", "20", "--poke", "0x1FF=1", "rom.ch8"])?
+    assert o.headless
+    assert o.cycles == 20
+    assert o.rom == "rom.ch8"
+    assert o.pokes.len() == 1
+    assert o.pokes[0] == 0x1FF * 256 + 1
+    let bad: Result<Options, bool> = try { Result.Ok(parse_args(["--scale", "99", "x"])?) } catch { Fault { .. } => Result.Err(false) }
+    match bad { Result.Ok(_) => { assert false }, Result.Err(_) => {} }
+}

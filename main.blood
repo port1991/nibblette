@@ -1,0 +1,295 @@
+namespace nibblette
+
+extern service Termios {
+    fn tcgetattr(fd: i32, mut tio: [u8]) -> i32 = "tcgetattr"
+    fn tcsetattr(fd: i32, action: i32, tio: [u8]) -> i32 = "tcsetattr"
+}
+
+/// Maps a keyboard character to a CHIP-8 key (1234/qwer/asdf/zxcv layout), or 16 if unmapped.
+pub fn key_for(ch: u8) -> u64 {
+    let lower = if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+    if lower == 49 { return 0x1 }
+    if lower == 50 { return 0x2 }
+    if lower == 51 { return 0x3 }
+    if lower == 52 { return 0xC }
+    if lower == 113 { return 0x4 }
+    if lower == 119 { return 0x5 }
+    if lower == 101 { return 0x6 }
+    if lower == 114 { return 0xD }
+    if lower == 97 { return 0x7 }
+    if lower == 115 { return 0x8 }
+    if lower == 100 { return 0x9 }
+    if lower == 102 { return 0xE }
+    if lower == 122 { return 0xA }
+    if lower == 120 { return 0x0 }
+    if lower == 99 { return 0xB }
+    if lower == 118 { return 0xF }
+    16
+}
+
+pub struct Options {
+    pub rom: str
+    pub headless: bool
+    pub cycles: u64
+    pub ascii: bool
+    pub ppm: str
+    pub scale: u64
+    pub ips: u64
+    pub cpf: u64
+    pub seed: u64
+    pub pokes: Vec<u64>
+    pub modern: bool
+    pub no_display_wait: bool
+    pub help: bool
+    pub version: bool
+    pub quiet: bool
+}
+
+pub const USAGE: str = "nibblette - a CHIP-8 emulator written in Blood
+
+Usage: nibblette [OPTIONS] ROM
+
+Modes:
+  (default)            play in the terminal: the 64x32 screen is drawn with Unicode half blocks
+      --headless       run without a terminal UI, then print the screen (for tests and scripts)
+  -c, --cycles N       stop after N cycles (default: headless 1000, terminal unlimited)
+      --ascii          dump the screen as ASCII art (# and .) instead of half blocks
+      --ppm FILE       write the screen as a binary PPM image
+      --scale N        PPM pixel scale, 1-32 (default 8)
+      --ips N          terminal speed in instructions per second (default 660)
+      --cpf N          cycles per 60 Hz timer frame (default 11)
+      --seed N         random seed for CxNN (default 0xC0FFEE)
+      --poke A=V       write byte V (decimal or 0x hex) at address A before running (repeatable)
+      --modern         SCHIP-style quirks: no VF reset, I unchanged by Fx55/Fx65, shifts use Vx, BxNN uses Vx
+      --no-display-wait  do not limit sprite draws to one per 60 Hz frame
+  -q, --quiet          headless: do not print the screen
+  -h, --help           show this help
+  -V, --version        show version
+
+Terminal keys:  1 2 3 4      CHIP-8   1 2 3 C
+                Q W E R               4 5 6 D
+                A S D F               7 8 9 E
+                Z X C V               A 0 B F
+  Esc or Ctrl-C quits.
+"
+
+fn parse_num(s: str) -> u64 fails { Fault } {
+    let r: Result<u64, bool> = if s.starts_with("0x") || s.starts_with("0X") {
+        try { Result.Ok(parse_hex(s[2..s.len()].clone())?) } catch { Fault { .. } => Result.Err(false) }
+    } else {
+        try { Result.Ok(std.text.parse_u64(s)?) } catch { std.Malformed { .. } | std.Overflow { .. } => Result.Err(false) }
+    }
+    match r {
+        Result.Ok(v) => v,
+        Result.Err(_) => { fail Fault { msg: "bad number '${s}'" } },
+    }
+}
+
+fn parse_hex(s: str) -> u64 fails { Fault } {
+    if s.len() == 0 { fail Fault { msg: "bad hex number" } }
+    let v = 0u64
+    for k in 0..s.len() {
+        let b = s.byte(k)
+        let d = if b >= 48 && b <= 57 { (b - 48).to_u64() }
+            else if b >= 97 && b <= 102 { (b - 87).to_u64() }
+            else if b >= 65 && b <= 70 { (b - 55).to_u64() }
+            else { fail Fault { msg: "bad hex number '${s}'" } }
+        if v > 0xFFFFFFFFFFFFFFF { fail Fault { msg: "hex number too large" } }
+        v = v * 16 + d
+    }
+    v
+}
+
+pub struct Fault {
+    pub msg: str
+}
+
+fn value_after(args: Vec<str>, i: u64, flag: str) -> str fails { Fault } {
+    if i + 1 >= args.len() { fail Fault { msg: "${flag} needs a value" } }
+    args[i + 1].clone()
+}
+
+pub fn parse_args(args: Vec<str>) -> Options fails { Fault } {
+    let o = Options { rom: "", headless: false, cycles: 0, ascii: false, ppm: "", scale: 8, ips: 660, cpf: 11, seed: 0xC0FFEE, pokes: [], modern: false, no_display_wait: false, help: false, version: false, quiet: false }
+    let i = 0u64
+    let only_rom = false
+    while i < args.len() {
+        let a = args[i].clone()
+        if !only_rom && a == "--" { only_rom = true }
+        else if !only_rom && (a == "-h" || a == "--help") { o.help = true }
+        else if !only_rom && (a == "-V" || a == "--version") { o.version = true }
+        else if !only_rom && a == "--headless" { o.headless = true }
+        else if !only_rom && a == "--ascii" { o.ascii = true }
+        else if !only_rom && a == "--modern" { o.modern = true }
+        else if !only_rom && a == "--no-display-wait" { o.no_display_wait = true }
+        else if !only_rom && (a == "-q" || a == "--quiet") { o.quiet = true }
+        else if !only_rom && (a == "-c" || a == "--cycles") { o.cycles = parse_num(value_after(args, i, a)?)?; i = i + 1 }
+        else if !only_rom && a == "--ppm" { o.ppm = value_after(args, i, a)?; i = i + 1 }
+        else if !only_rom && a == "--scale" { o.scale = parse_num(value_after(args, i, a)?)?; i = i + 1 }
+        else if !only_rom && a == "--ips" { o.ips = parse_num(value_after(args, i, a)?)?; i = i + 1 }
+        else if !only_rom && a == "--cpf" { o.cpf = parse_num(value_after(args, i, a)?)?; i = i + 1 }
+        else if !only_rom && a == "--seed" { o.seed = parse_num(value_after(args, i, a)?)?; i = i + 1 }
+        else if !only_rom && a == "--poke" {
+            let p = value_after(args, i, a)?
+            i = i + 1
+            let eq: Option<u64> = try { Option.Some(p.find("=")?) } catch { std.NotFound { .. } => Option.None<u64> }
+            match eq {
+                Option.Some(k) => {
+                    let addr = parse_num(p[0..k].clone())?
+                    let val = parse_num(p[k + 1..p.len()].clone())?
+                    if addr >= 4096 || val > 255 { fail Fault { msg: "--poke out of range: ${p}" } }
+                    o.pokes.push(addr * 256 + val)
+                },
+                Option.None => { fail Fault { msg: "--poke expects ADDR=VALUE, got '${p}'" } },
+            }
+        }
+        else if !only_rom && a.starts_with("-") && a != "-" { fail Fault { msg: "unknown option '${a}'" } }
+        else if o.rom.len() == 0 { o.rom = a }
+        else { fail Fault { msg: "unexpected argument '${a}'" } }
+        i = i + 1
+    }
+    if o.scale == 0 || o.scale > 32 { fail Fault { msg: "--scale must be 1-32" } }
+    if o.cpf == 0 || o.cpf > 100000 { fail Fault { msg: "--cpf must be 1-100000" } }
+    if o.ips == 0 || o.ips > 1000000 { fail Fault { msg: "--ips must be 1-1000000" } }
+    o
+}
+
+fn apply_options(mut c: Chip8, o: Options) {
+    c.cpf = o.cpf
+    if o.modern {
+        c.quirk_vf_reset = false
+        c.quirk_memory = false
+        c.quirk_shift = true
+        c.quirk_jump = true
+    }
+    if o.no_display_wait { c.quirk_display_wait = false }
+    for p in o.pokes { c.mem[p / 256] = (p % 256).to_u8() }
+}
+
+fn read_rom(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try { Option.Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => Option.None<Vec<u8>> }
+}
+
+fn write_out(s: str) needs { std.sys.Stdio } {
+    let _written = try { std.sys.Stdio.write_out(std.bytes.of_str(s))?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn run_headless(mut c: Chip8, o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let limit = if o.cycles == 0 { 1000 } else { o.cycles }
+    let n = 0u64
+    while n < limit {
+        if !step(mut c) {
+            std.sys.Stdio.eprintln("nibblette: ${c.error} at pc=0x${hex4(c.pc)} after ${n} cycles")
+            return 1
+        }
+        n = n + 1
+    }
+    if !o.quiet {
+        if o.ascii { write_out(render_ascii(c)) } else { write_out(render_blocks(c)) }
+    }
+    if o.ppm.len() > 0 {
+        let ok = try { std.sys.Fs.write(o.ppm, render_ppm(c, o.scale))?; true } catch { std.sys.IoError { .. } => false }
+        if !ok { std.sys.Stdio.eprintln("nibblette: cannot write '${o.ppm}'"); return 1 }
+    }
+    0
+}
+
+pub fn hex4(v: u16) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.new()
+    for k in 0..4 {
+        let d = ((v >> (((3 - k) * 4).to_u16())) & 0xF).to_u64()
+        out.push_str(digits[d..d + 1].clone())
+    }
+    out.into_str_lossy()
+}
+
+fn run_terminal(mut c: Chip8, o: Options) -> u8 needs { std.sys.Stdio, std.os.Libc, Termios, std.sys.Clock } {
+    let saved = std.bytes.Bytes.zeroed(64)
+    if Termios.tcgetattr(0, mut saved.slice_mut(0, 64)) != 0 {
+        std.sys.Stdio.eprintln("nibblette: standard input is not a terminal; use --headless")
+        return 2
+    }
+    let raw = std.bytes.Bytes.zeroed(64)
+    for k in 0..64 { raw.set(k, saved.byte(k)) }
+    // c_lflag at offset 12: clear ICANON (0x2), ECHO (0x8), ISIG (0x1)
+    let lflag = raw.byte(12) & 0xF4
+    raw.set(12, lflag)
+    // c_cc[VMIN] = 0, c_cc[VTIME] = 0 (offsets 23 and 22)
+    raw.set(23, 0)
+    raw.set(22, 0)
+    let _ = Termios.tcsetattr(0, 0, raw.view_of())
+    write_out("\u{1b}[?1049h\u{1b}[?25l\u{1b}[2J")
+
+    let start = std.sys.Clock.now()
+    let ns_per_cycle = 1000000000 / o.ips
+    let hold_ns = 150000000u64
+    let last_seen: Vec<u64> = []
+    for _k in 0..16 { last_seen.push(0) }
+    let quit = false
+    let code = 0u8
+    let buf = std.bytes.Bytes.zeroed(32)
+    while !quit {
+        if o.cycles > 0 && c.cycles >= o.cycles { break }
+        let n = try { std.os.Libc.read(0, mut buf.slice_mut(0, 32))? } catch { std.os.Errno { .. } => 0 }
+        let now = std.sys.Clock.now()
+        if n > 0 {
+            for k in 0..n.to_u64() {
+                let ch = buf.byte(k)
+                if ch == 27 || ch == 3 { quit = true }
+                let key = key_for(ch)
+                if key < 16 { last_seen[key] = now }
+            }
+        }
+        for k in 0..16 {
+            c.keys[k] = last_seen[k] != 0 && now - last_seen[k] < hold_ns
+        }
+        // run cycles owed by elapsed time
+        let elapsed = now - start
+        let owed = elapsed / ns_per_cycle
+        let budget = 0u64
+        while c.cycles < owed && budget < 2000 && !quit {
+            if o.cycles > 0 && c.cycles >= o.cycles { break }
+            if !step(mut c) {
+                quit = true
+                code = 1
+                break
+            }
+            budget = budget + 1
+        }
+        if c.draw_flag {
+            c.draw_flag = false
+            let sound = if c.st > 0 { "\u{7}" } else { "" }
+            write_out("\u{1b}[H${render_blocks(c)}\u{1b}[0m nibblette  Esc quits${sound}\u{1b}[K\n")
+        }
+        std.sys.Clock.sleep(std.time.nanos(2000000))
+    }
+    write_out("\u{1b}[?25h\u{1b}[?1049l")
+    let _ = Termios.tcsetattr(0, 0, saved.view_of())
+    if code != 0 { std.sys.Stdio.eprintln("nibblette: ${c.error}") }
+    code
+}
+
+fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, std.sys.Clock, Termios } {
+    let parsed: Result<Options, str> = try { Result.Ok(parse_args(args)?) } catch { Fault { msg: why } => Result.Err(why.clone()) }
+    let o = match parsed {
+        Result.Ok(x) => x,
+        Result.Err(msg) => { std.sys.Stdio.eprintln("nibblette: ${msg}\nTry 'nibblette --help'."); return 2 }
+    }
+    if o.help { write_out(USAGE); return 0 }
+    if o.version { write_out("nibblette 0.1.0\n"); return 0 }
+    if o.rom.len() == 0 { std.sys.Stdio.eprintln("nibblette: no ROM given\nTry 'nibblette --help'."); return 2 }
+    let rom = match read_rom(o.rom) {
+        Option.Some(d) => d,
+        Option.None => { std.sys.Stdio.eprintln("nibblette: cannot read ROM '${o.rom}'"); return 2 }
+    }
+    let c = new_chip(o.seed)
+    if !load_rom(mut c, rom) { std.sys.Stdio.eprintln("nibblette: ROM '${o.rom}' is empty or larger than 3584 bytes"); return 2 }
+    apply_options(mut c, o)
+    let headless = o.headless || !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1)
+    if headless { run_headless(mut c, o) } else { run_terminal(mut c, o) }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Env } {
+    provide { Termios } { dispatch(std.os.args()) }
+}

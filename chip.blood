@@ -1,0 +1,348 @@
+namespace nibblette
+
+/// CHIP-8 machine state. Original COSMAC VIP behaviour by default.
+pub struct Chip8 {
+    pub mem: Vec<u8>
+    pub v: Vec<u8>
+    pub i: u16
+    pub pc: u16
+    pub stack: Vec<u16>
+    pub sp: u64
+    pub dt: u8
+    pub st: u8
+    pub display: Vec<u8>
+    pub keys: Vec<bool>
+    pub rng: std.rand.Rng
+    pub draw_flag: bool
+    pub waiting: bool
+    pub wait_reg: u64
+    pub wait_key: u64
+    pub wait_release: bool
+    pub drew_this_frame: bool
+    pub cpf: u64
+    pub cycles_in_frame: u64
+    pub cycles: u64
+    pub frames: u64
+    pub error: str
+    pub quirk_vf_reset: bool
+    pub quirk_memory: bool
+    pub quirk_shift: bool
+    pub quirk_jump: bool
+    pub quirk_clip: bool
+    pub quirk_display_wait: bool
+}
+
+fn font() -> Vec<u8> { [
+    0xF0, 0x90, 0x90, 0x90, 0xF0,
+    0x20, 0x60, 0x20, 0x20, 0x70,
+    0xF0, 0x10, 0xF0, 0x80, 0xF0,
+    0xF0, 0x10, 0xF0, 0x10, 0xF0,
+    0x90, 0x90, 0xF0, 0x10, 0x10,
+    0xF0, 0x80, 0xF0, 0x10, 0xF0,
+    0xF0, 0x80, 0xF0, 0x90, 0xF0,
+    0xF0, 0x10, 0x20, 0x40, 0x40,
+    0xF0, 0x90, 0xF0, 0x90, 0xF0,
+    0xF0, 0x90, 0xF0, 0x10, 0xF0,
+    0xF0, 0x90, 0xF0, 0x90, 0x90,
+    0xE0, 0x90, 0xE0, 0x90, 0xE0,
+    0xF0, 0x80, 0x80, 0x80, 0xF0,
+    0xE0, 0x90, 0x90, 0x90, 0xE0,
+    0xF0, 0x80, 0xF0, 0x80, 0xF0,
+    0xF0, 0x80, 0xF0, 0x80, 0x80,
+] }
+
+pub fn new_chip(seed: u64) -> Chip8 {
+    let mem: Vec<u8> = []
+    for _k in 0..4096 { mem.push(0) }
+    for k in 0..80 { let f = font(); mem[0x50 + k] = f[k] }
+    let v: Vec<u8> = []
+    for _k in 0..16 { v.push(0) }
+    let display: Vec<u8> = []
+    for _k in 0..2048 { display.push(0) }
+    let keys: Vec<bool> = []
+    for _k in 0..16 { keys.push(false) }
+    Chip8 {
+        mem: mem, v: v, i: 0, pc: 0x200, stack: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], sp: 0, dt: 0, st: 0,
+        display: display, keys: keys, rng: std.rand.seeded(seed),
+        draw_flag: false, waiting: false, wait_reg: 0, wait_key: 0, wait_release: false,
+        drew_this_frame: false, cpf: 11, cycles_in_frame: 0, cycles: 0, frames: 0, error: "",
+        quirk_vf_reset: true, quirk_memory: true, quirk_shift: false, quirk_jump: false,
+        quirk_clip: true, quirk_display_wait: true,
+    }
+}
+
+pub fn load_rom(mut c: Chip8, rom: Vec<u8>) -> bool {
+    if rom.len() == 0 || rom.len() > 4096 - 0x200 { return false }
+    for k in 0..rom.len() { c.mem[0x200 + k] = rom[k] }
+    true
+}
+
+fn tick_frame(mut c: Chip8) {
+    if c.dt > 0 { c.dt = c.dt - 1 }
+    if c.st > 0 { c.st = c.st - 1 }
+    c.drew_this_frame = false
+    c.cycles_in_frame = 0
+    c.frames = c.frames + 1
+}
+
+fn skip(mut c: Chip8) {
+    c.pc = c.pc + 4
+}
+
+fn next(mut c: Chip8) {
+    c.pc = c.pc + 2
+}
+
+fn draw_sprite(mut c: Chip8, x: u64, y: u64, n: u64) {
+    let collision = false
+    let x0 = x % 64
+    let y0 = y % 32
+    for row in 0..n {
+        let addr = c.i.to_u64() + row
+        if addr >= 4096 { break }
+        let bits = c.mem[addr]
+        let py = y0 + row
+        if py >= 32 {
+            if c.quirk_clip { break }
+        }
+        let yy = py % 32
+        for col in 0..8 {
+            if (bits & (0x80u8 >> col.to_u8())) == 0 { continue }
+            let px = x0 + col
+            if px >= 64 {
+                if c.quirk_clip { continue }
+            }
+            let xx = px % 64
+            let idx = yy * 64 + xx
+            if c.display[idx] == 1 { collision = true }
+            c.display[idx] = c.display[idx] ^ 1
+        }
+    }
+    c.v[15] = if collision { 1 } else { 0 }
+    c.draw_flag = true
+    c.drew_this_frame = true
+}
+
+/// Executes one instruction (or one stalled cycle while waiting). Returns false on error.
+pub fn step(mut c: Chip8) -> bool {
+    if c.error.len() > 0 { return false }
+    c.cycles = c.cycles + 1
+    c.cycles_in_frame = c.cycles_in_frame + 1
+    let frame_done = c.cycles_in_frame >= c.cpf
+
+    if c.waiting {
+        if !c.wait_release {
+            for k in 0..16 {
+                if c.keys[k] { c.wait_release = true; c.wait_key = k; break }
+            }
+        } else if !c.keys[c.wait_key] {
+            c.v[c.wait_reg] = c.wait_key.to_u8()
+            c.waiting = false
+            c.wait_release = false
+            next(mut c)
+        }
+        if frame_done { tick_frame(mut c) }
+        return true
+    }
+
+    let pc = c.pc.to_u64()
+    if pc + 1 >= 4096 { c.error = "program counter out of memory"; return false }
+    let op = (c.mem[pc].to_u16() << 8) | c.mem[pc + 1].to_u16()
+    let nnn = op & 0x0FFF
+    let nn = (op & 0x00FF).to_u8()
+    let x = ((op & 0x0F00) >> 8).to_u64()
+    let y = ((op & 0x00F0) >> 4).to_u64()
+    let n = (op & 0x000F).to_u64()
+    let hi = op >> 12
+
+    if hi == 0xD && c.quirk_display_wait && c.drew_this_frame {
+        // Display wait: hold this draw until the next 60 Hz frame.
+        if frame_done { tick_frame(mut c) }
+        return true
+    }
+
+    if hi == 0x0 {
+        if op == 0x00E0 {
+            for k in 0..2048 { c.display[k] = 0 }
+            c.draw_flag = true
+            next(mut c)
+        } else if op == 0x00EE {
+            if c.sp == 0 { c.error = "stack underflow on return"; return false }
+            c.sp = c.sp - 1
+            c.pc = c.stack[c.sp] + 2
+        } else {
+            // 0NNN: SYS, ignored on modern interpreters.
+            next(mut c)
+        }
+    } else if hi == 0x1 {
+        c.pc = nnn
+    } else if hi == 0x2 {
+        if c.sp >= 16 { c.error = "stack overflow on call"; return false }
+        c.stack[c.sp] = c.pc
+        c.sp = c.sp + 1
+        c.pc = nnn
+    } else if hi == 0x3 {
+        if c.v[x] == nn { skip(mut c) } else { next(mut c) }
+    } else if hi == 0x4 {
+        if c.v[x] != nn { skip(mut c) } else { next(mut c) }
+    } else if hi == 0x5 {
+        if n != 0 { c.error = "unknown opcode"; return false }
+        if c.v[x] == c.v[y] { skip(mut c) } else { next(mut c) }
+    } else if hi == 0x6 {
+        c.v[x] = nn
+        next(mut c)
+    } else if hi == 0x7 {
+        c.v[x] = c.v[x].wrapping_add(nn)
+        next(mut c)
+    } else if hi == 0x8 {
+        let vx = c.v[x]
+        let vy = c.v[y]
+        if n == 0x0 {
+            c.v[x] = vy
+        } else if n == 0x1 {
+            c.v[x] = vx | vy
+            if c.quirk_vf_reset { c.v[15] = 0 }
+        } else if n == 0x2 {
+            c.v[x] = vx & vy
+            if c.quirk_vf_reset { c.v[15] = 0 }
+        } else if n == 0x3 {
+            c.v[x] = vx ^ vy
+            if c.quirk_vf_reset { c.v[15] = 0 }
+        } else if n == 0x4 {
+            let sum = vx.to_u16() + vy.to_u16()
+            c.v[x] = (sum & 0xFF).to_u8()
+            c.v[15] = if sum > 0xFF { 1 } else { 0 }
+        } else if n == 0x5 {
+            c.v[x] = vx.wrapping_sub(vy)
+            c.v[15] = if vx >= vy { 1 } else { 0 }
+        } else if n == 0x6 {
+            let src = if c.quirk_shift { vx } else { vy }
+            c.v[x] = src >> 1
+            c.v[15] = src & 1
+        } else if n == 0x7 {
+            c.v[x] = vy.wrapping_sub(vx)
+            c.v[15] = if vy >= vx { 1 } else { 0 }
+        } else if n == 0xE {
+            let src = if c.quirk_shift { vx } else { vy }
+            c.v[x] = src << 1
+            c.v[15] = src >> 7
+        } else {
+            c.error = "unknown opcode"
+            return false
+        }
+        next(mut c)
+    } else if hi == 0x9 {
+        if n != 0 { c.error = "unknown opcode"; return false }
+        if c.v[x] != c.v[y] { skip(mut c) } else { next(mut c) }
+    } else if hi == 0xA {
+        c.i = nnn
+        next(mut c)
+    } else if hi == 0xB {
+        let off = if c.quirk_jump { c.v[x] } else { c.v[0] }
+        c.pc = (nnn + off.to_u16()) & 0x0FFF
+    } else if hi == 0xC {
+        let r = (c.rng.next() & 0xFF).to_u8()
+        c.v[x] = r & nn
+        next(mut c)
+    } else if hi == 0xD {
+        draw_sprite(mut c, c.v[x].to_u64(), c.v[y].to_u64(), n)
+        next(mut c)
+    } else if hi == 0xE {
+        let key = c.v[x].to_u64() & 0x0F
+        if nn == 0x9E {
+            if c.keys[key] { skip(mut c) } else { next(mut c) }
+        } else if nn == 0xA1 {
+            if !c.keys[key] { skip(mut c) } else { next(mut c) }
+        } else {
+            c.error = "unknown opcode"
+            return false
+        }
+    } else if hi == 0xF {
+        if nn == 0x07 {
+            c.v[x] = c.dt
+        } else if nn == 0x0A {
+            c.waiting = true
+            c.wait_reg = x
+            c.wait_release = false
+            if frame_done { tick_frame(mut c) }
+            return true
+        } else if nn == 0x15 {
+            c.dt = c.v[x]
+        } else if nn == 0x18 {
+            c.st = c.v[x]
+        } else if nn == 0x1E {
+            c.i = (c.i.wrapping_add(c.v[x].to_u16())) & 0x0FFF
+        } else if nn == 0x29 {
+            c.i = 0x50 + ((c.v[x] & 0x0F).to_u16() * 5)
+        } else if nn == 0x33 {
+            let val = c.v[x]
+            let base = c.i.to_u64()
+            if base + 2 >= 4096 { c.error = "BCD write out of memory"; return false }
+            c.mem[base] = val / 100
+            c.mem[base + 1] = (val / 10) % 10
+            c.mem[base + 2] = val % 10
+        } else if nn == 0x55 {
+            let base = c.i.to_u64()
+            if base + x >= 4096 { c.error = "store out of memory"; return false }
+            for k in 0..(x + 1) { c.mem[base + k] = c.v[k] }
+            if c.quirk_memory { c.i = c.i.wrapping_add((x + 1).to_u16()) & 0x0FFF }
+        } else if nn == 0x65 {
+            let base = c.i.to_u64()
+            if base + x >= 4096 { c.error = "load out of memory"; return false }
+            for k in 0..(x + 1) { c.v[k] = c.mem[base + k] }
+            if c.quirk_memory { c.i = c.i.wrapping_add((x + 1).to_u16()) & 0x0FFF }
+        } else {
+            c.error = "unknown opcode"
+            return false
+        }
+        next(mut c)
+    } else {
+        c.error = "unknown opcode"
+        return false
+    }
+    if frame_done { tick_frame(mut c) }
+    true
+}
+
+/// Renders the 64x32 display with Unicode half blocks (16 text rows).
+pub fn render_blocks(c: Chip8) -> str {
+    let out = std.bytes.Bytes.new()
+    for row in 0..16 {
+        for col in 0..64 {
+            let top = c.display[(row * 2) * 64 + col] == 1
+            let bot = c.display[(row * 2 + 1) * 64 + col] == 1
+            if top && bot { out.push_str("\u{2588}") }
+            else if top { out.push_str("\u{2580}") }
+            else if bot { out.push_str("\u{2584}") }
+            else { out.push_str(" ") }
+        }
+        out.push_str("\n")
+    }
+    out.into_str_lossy()
+}
+
+/// Renders the display as ASCII art (# on, . off).
+pub fn render_ascii(c: Chip8) -> str {
+    let out = std.bytes.Bytes.new()
+    for row in 0..32 {
+        for col in 0..64 {
+            if c.display[row * 64 + col] == 1 { out.push_str("#") } else { out.push_str(".") }
+        }
+        out.push_str("\n")
+    }
+    out.into_str_lossy()
+}
+
+/// Binary PPM (P6) image of the display, scaled by `scale`.
+pub fn render_ppm(c: Chip8, scale: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("P6\n${64 * scale} ${32 * scale}\n255\n")
+    for row in 0..(32 * scale) {
+        for col in 0..(64 * scale) {
+            let on = c.display[(row / scale) * 64 + (col / scale)] == 1
+            if on { out.push_byte(0x9B); out.push_byte(0xF0); out.push_byte(0xA0) }
+            else { out.push_byte(0x0B); out.push_byte(0x12); out.push_byte(0x10) }
+        }
+    }
+    out.into_vec()
+}

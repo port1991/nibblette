@@ -1,0 +1,5 @@
+* text=auto eol=lf
+*.ch8 binary
+*.ppm binary
+*.png binary
+*.gif binary
