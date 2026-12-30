@@ -1,5 +1,7 @@
 # nibblette
 
+[![CI](https://github.com/port1991/nibblette/actions/workflows/ci.yml/badge.svg)](https://github.com/port1991/nibblette/actions/workflows/ci.yml)
+
 nibblette is an independent project by zatoshi.dev, built with the Blood programming language. It is not affiliated with or endorsed by the Blood project.
 
 A CHIP-8 emulator written from scratch in Blood. It implements all 35 standard CHIP-8 instructions, the 64x32 display, delay and sound timers, and the 16-key keypad, with original COSMAC VIP behaviour as the default.
